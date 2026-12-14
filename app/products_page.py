@@ -30,6 +30,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from playwright.sync_api import Download, Locator, Page, Response
 from playwright.sync_api import Error as PlaywrightError
@@ -57,8 +58,22 @@ logger = get_logger("products-page")
 
 #: Request types worth logging / inspecting after Export (not images, fonts, css).
 _API_RESOURCE_TYPES = frozenset({"xhr", "fetch", "document", "other"})
-#: How many post-Export requests the failure log keeps.
-_TRAFFIC_KEPT = 25
+#: How many Amazon API calls after the click the failure log keeps (the first ones).
+_TRAFFIC_KEPT = 30
+#: Host of the Campaign Manager page and its API (a9g-api-gateway).
+_AMAZON_ADS_HOST = "advertising.amazon.com"
+#: Shortest wait for an Export's file, whatever DOWNLOAD_TIMEOUT_MS says.  Seen
+#: live 2026-12-14: Export builds the file in the browser from the page's API
+#: (no notice, button unchanged) and 565-643 rows took longer than 120 s.
+MIN_EXPORT_TIMEOUT_S = 300.0
+#: Extra wait per exported row on top of a fixed 60 s.
+EXPORT_SECONDS_PER_ROW = 0.5
+
+
+def export_timeout_s(configured_ms: int, rows: int | None) -> float:
+    """How long to wait for one Export: the larger of the setting, the floor and the size estimate."""
+    estimate = 60.0 + EXPORT_SECONDS_PER_ROW * (rows or 0)
+    return max(configured_ms / 1000, MIN_EXPORT_TIMEOUT_S, estimate)
 _FILE_CONTENT_TYPES = ("text/csv", "application/csv", "text/comma-separated-values", "text/tab-separated-values")
 _FILE_EXTENSIONS = (".csv", ".csv.gz", ".tsv")
 _DISPOSITION_NAME = re.compile(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", re.IGNORECASE)
@@ -186,6 +201,9 @@ class ProductsPage:
     #: Export clicked 3 s after the previous one never produced a file, while
     #: one clicked 11 s after did.
     export_gap_s: float = 10.0
+    #: Seconds after the click before Export may be clicked a second time (only
+    #: if the first click set off no Amazon API call).
+    reclick_after_s: float = 60.0
 
     def __init__(self, session: BrowserSession, settings: Settings, *, page_by_page: bool = False) -> None:
         self.session = session
@@ -550,7 +568,7 @@ class ProductsPage:
 
         for number in range(1, self.settings.max_pages + 1):
             logger.info("Page %d: exporting rows %d-%d of %d", number, shown.first, shown.last, shown.total)
-            exported = self.export_current_page(period, number)
+            exported = self.export_current_page(period, number, expected_rows=shown.last)
             result.files.append(exported)
             rows = len(read_export(exported.path))
             if rows >= shown.total:
@@ -594,7 +612,7 @@ class ProductsPage:
             shown = self.next_page(shown)
             number += 1
         logger.info("Page %d (last): exporting rows 1-%d of %d", number, shown.last, shown.total)
-        exported = self.export_current_page(period, number)
+        exported = self.export_current_page(period, number, expected_rows=shown.total)
         rows = len(read_export(exported.path))
         if rows < shown.total:
             exported.path.unlink(missing_ok=True)
@@ -624,11 +642,19 @@ class ProductsPage:
         assert shown is not None
         return shown
 
-    def export_current_page(self, period: ResolvedPeriod, number: int) -> DownloadResult:
-        """Click Export and save the file it produces.
+    def export_current_page(
+        self, period: ResolvedPeriod, number: int, *, expected_rows: int | None = None
+    ) -> DownloadResult:
+        """Click Export once and save the file it produces.
 
         Export may download at once, open a small menu (e.g. CSV), or open a
         dialog with its own button; each is tried in turn while waiting.
+
+        Seen live 2026-12-14: for a large table Export shows nothing and leaves
+        the button as it was while the page pulls every row from Amazon's API
+        and builds the file, which takes minutes.  Clicking Export again then
+        starts it over, so a second click happens only when the first one
+        set off no API call at all.  The wait grows with ``expected_rows``.
         """
         control = self._require("export_button")
         if self._last_export_at is not None:
@@ -646,8 +672,11 @@ class ProductsPage:
         #: Responses that carry the file itself (CSV / attachment), in case the
         #: page fetches the export but its own download trigger never fires.
         file_responses: list[Response] = []
-        #: Page requests made after the click (path only), for the failure log.
+        #: Amazon API calls made after the click (path only, with seconds since
+        #: the click), for the progress and failure logs.
         traffic: list[str] = []
+        api_calls = [0]
+        clicked_at = [time.monotonic()]
 
         def on_download(download: Download) -> None:
             captured.append(download)
@@ -661,8 +690,13 @@ class ProductsPage:
             try:
                 if response.request.resource_type not in _API_RESOURCE_TYPES:
                     return
-                traffic.append(f"{response.request.method} {safe_url(response.url)} -> {response.status}")
-                del traffic[:-_TRAFFIC_KEPT]
+                if urlsplit(response.url).hostname == _AMAZON_ADS_HOST:
+                    api_calls[0] += 1
+                    if len(traffic) < _TRAFFIC_KEPT:
+                        offset = time.monotonic() - clicked_at[0]
+                        traffic.append(
+                            f"+{offset:5.1f}s {response.request.method} {safe_url(response.url)} -> {response.status}"
+                        )
                 if response.ok and _looks_like_export_file(response.url, response.headers):
                     file_responses.append(response)
             except Exception:  # never let diagnostics break the export
@@ -672,12 +706,19 @@ class ProductsPage:
         self.page.on("download", on_download)
         context.on("page", on_page)
         context.on("response", on_response)
-        timeout_s = self.settings.download_timeout_ms / 1000
+        timeout_s = export_timeout_s(self.settings.download_timeout_ms, expected_rows)
+        logger.info(
+            "Clicking Export on page %d; waiting up to %.0f s for the file%s",
+            number,
+            timeout_s,
+            f" ({expected_rows} rows)" if expected_rows else "",
+        )
         try:
             control.click()
-            started = time.monotonic()
+            started = clicked_at[0] = time.monotonic()
             deadline = started + timeout_s
             menu_tried = confirm_tried = reclicked = noticed = False
+            next_progress = 60.0
             popup_seen_at: float | None = None
             file_seen_at: float | None = None
             while not captured and time.monotonic() < deadline:
@@ -700,15 +741,32 @@ class ProductsPage:
                     shown = self._export_notices()
                     if shown:
                         logger.info("After Export on page %d the page shows: %s", number, shown)
-                if not reclicked and not popups and not file_responses and elapsed > 45:
+                if not reclicked and not popups and not file_responses and elapsed > self.reclick_after_s:
                     reclicked = True
-                    if self._export_is_busy(control):
-                        # A second click while Amazon is still building the file
-                        # can cancel it and start over; wait for the first one.
-                        logger.info("Export on page %d is still being prepared; waiting (no second click)", number)
+                    if api_calls[0] or self._export_is_busy(control):
+                        # The page is working on it; a second click would start over.
+                        logger.info(
+                            "Export on page %d is still being prepared (%d Amazon API call(s) since the click); "
+                            "waiting, no second click",
+                            number,
+                            api_calls[0],
+                        )
                     else:
-                        logger.warning("No file 45 s after Export on page %d; clicking Export again", number)
+                        logger.warning(
+                            "Export on page %d set off nothing in %.0f s; clicking Export again",
+                            number,
+                            self.reclick_after_s,
+                        )
                         control.click()
+                if elapsed > next_progress:
+                    next_progress += 60.0
+                    logger.info(
+                        "Still waiting for the Export file on page %d: %.0f of %.0f s, %d Amazon API call(s) so far",
+                        number,
+                        elapsed,
+                        timeout_s,
+                        api_calls[0],
+                    )
                 if file_responses and file_seen_at is None:
                     file_seen_at = time.monotonic()
                 if file_seen_at is not None and time.monotonic() - file_seen_at > 10:
@@ -737,16 +795,17 @@ class ProductsPage:
         logger.error("Export on page %d: visible notices/menus: %s", number, shown or "none")
         if traffic:
             logger.error(
-                "Export on page %d: last %d page request(s) after the click:\n  %s",
+                "Export on page %d: %d Amazon API call(s) after the click; the first %d:\n  %s",
                 number,
+                api_calls[0],
                 len(traffic),
                 "\n  ".join(traffic),
             )
         else:
-            logger.error("Export on page %d: the page made no request at all after the click", number)
+            logger.error("Export on page %d: the page made no Amazon API call after the click", number)
         self.session.capture_failure("export-timeout")
         raise DownloadError(
-            f"Clicked Export on page {number}, but no file arrived within {self.settings.download_timeout_ms} ms "
+            f"Clicked Export on page {number}, but no file arrived within {timeout_s * 1000:.0f} ms "
             "(config/selectors.json 'export_button' / 'export_menu_item'; see the notices logged above)."
         )
 

@@ -269,12 +269,15 @@ def test_export_fetched_over_the_network_without_a_download_is_still_captured(pr
     assert combine_exports(paged.paths, expected_total=paged.total).row_count == 8
 
 
-def test_export_without_a_file_logs_what_the_page_shows(products_page, settings, caplog):
+def test_export_without_a_file_logs_what_the_page_shows(products_page, settings, caplog, monkeypatch):
     import dataclasses
     import logging
 
     from app.exceptions import DownloadError
 
+    monkeypatch.setattr("app.products_page.MIN_EXPORT_TIMEOUT_S", 0)
+    monkeypatch.setattr("app.products_page.EXPORT_SECONDS_PER_ROW", 0)
+    monkeypatch.setattr("app.products_page.export_timeout_s", lambda configured, rows: configured / 1000)
     products_page.settings = dataclasses.replace(settings, download_timeout_ms=12_000)
     products_page.page.set_content(_small_page(
         'const t = document.createElement("div"); t.setAttribute("role", "status");'
@@ -286,3 +289,41 @@ def test_export_without_a_file_logs_what_the_page_shows(products_page, settings,
     with caplog.at_level(logging.INFO, logger="products-report"), pytest.raises(DownloadError):
         products_page.export_all(yesterday)
     assert "Your export is being prepared" in caplog.text
+
+
+def test_export_busy_with_amazon_api_calls_is_not_clicked_twice(products_page):
+    # Seen live 2026-12-14: Export pulls rows from the page's API for minutes with
+    # no visible sign; a second click would start it over.
+    products_page.reclick_after_s = 2
+    products_page.page.route(
+        "https://advertising.amazon.com/a9g-api-gateway/**",
+        lambda route: route.fulfill(status=200, body="{}", headers={"access-control-allow-origin": "*"}),
+    )
+    rows = json.dumps(HEADER) + ' + "\\n" + ' + " + ".join(
+        f'"\\"Product {i}\\",Delivering,Product,Eligible,\\"$1.50\\",9.71%,\\"1,000\\",{i},\\"$1.00\\",1,0,\\"$0.00\\"\\n"'
+        for i in range(1, 9)
+    )
+    products_page.page.set_content(_small_page(
+        "window.clicks = (window.clicks || 0) + 1;"
+        'fetch("https://advertising.amazon.com/a9g-api-gateway/cm/api/performance/asins/v1", {method: "POST"});'
+        "setTimeout(() => {"
+        "  if (window.clicks !== 1) return;"
+        f"  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([{rows}]));"
+        "  a.download = 'Products.csv'; document.body.appendChild(a); a.click();"
+        "}, 5000);"
+    ))
+    yesterday = ResolvedPeriod("yesterday", date(2026, 10, 28))
+    products_page.select_period(yesterday)
+
+    paged = products_page.export_all(yesterday)
+
+    assert products_page.page.evaluate("window.clicks") == 1
+    assert combine_exports(paged.paths, expected_total=paged.total).row_count == 8
+
+
+def test_export_wait_grows_with_rows_and_ignores_a_short_setting():
+    from app.products_page import export_timeout_s
+
+    assert export_timeout_s(120_000, None) == 300  # the server's old 120 s is raised to the floor
+    assert export_timeout_s(120_000, 642) == 60 + 0.5 * 642
+    assert export_timeout_s(900_000, 642) == 900
