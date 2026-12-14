@@ -30,6 +30,45 @@ logger = get_logger("browser")
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
+#: Runs in every page before Amazon's own code.
+#:
+#: 1. Hides the File System Access API (showSaveFilePicker & co.).  Seen live
+#:    2026-12-14: for a large table Export fetched every row and then produced
+#:    nothing -- no download, no notice, no error.  A save dialog cannot open
+#:    in headless Chromium, so code that prefers it stalls; without it, web
+#:    apps fall back to an ordinary <a download> that Playwright captures.
+#: 2. Keeps a reference to every file-like Blob handed to URL.createObjectURL,
+#:    so a file the page built but never managed to download can still be read
+#:    back and saved (ProductsPage.export_current_page).
+EXPORT_HELPER_SCRIPT = r"""
+(() => {
+  for (const name of ["showSaveFilePicker", "showOpenFilePicker", "showDirectoryPicker"]) {
+    try { delete window[name]; } catch (e) {}
+    try { delete Window.prototype[name]; } catch (e) {}
+    try {
+      if (name in window) Object.defineProperty(window, name, {value: undefined, configurable: true, writable: true});
+    } catch (e) {}
+  }
+  try {
+    if (window.__adflowBlobs) return;
+    const FILE_TYPES = /^$|csv|text\/plain|tab-separated|octet-stream|spreadsheet|excel/i;
+    const original = URL.createObjectURL.bind(URL);
+    window.__adflowBlobs = [];
+    window.__adflowBlobSeq = 0;
+    URL.createObjectURL = function (obj) {
+      const url = original(obj);
+      try {
+        if (obj instanceof Blob && obj.size >= 16 && FILE_TYPES.test(obj.type || "")) {
+          window.__adflowBlobs.push({seq: ++window.__adflowBlobSeq, blob: obj, type: obj.type, size: obj.size});
+          if (window.__adflowBlobs.length > 20) window.__adflowBlobs.shift();
+        }
+      } catch (e) {}
+      return url;
+    };
+  } catch (e) {}
+})();
+"""
+
 
 def safe_url(url: str) -> str:
     """Scheme, host and path only.
@@ -92,30 +131,53 @@ class BrowserSession:
             self.settings.session_dir,
         )
         self._playwright = sync_playwright().start()
+        # The full Chromium (channel "chromium") behaves like the browser a
+        # person uses; Playwright's default headless shell is a cut-down build.
+        channel = self.settings.browser_channel if self.headless else ""
         try:
-            self._context = self._playwright.chromium.launch_persistent_context(
-                user_data_dir=str(self.settings.session_dir),
-                headless=self.headless,
-                accept_downloads=True,
-                downloads_path=str(self.settings.download_dir),
-                args=list(self.settings.browser_args),
-                slow_mo=self.settings.slow_mo_ms or 0,
-                user_agent=self.settings.user_agent,
-                viewport={
-                    "width": self.settings.viewport_width,
-                    "height": self.settings.viewport_height,
-                },
-                locale="en-US",
-                timezone_id=timezone_id,
-            )
+            try:
+                self._context = self._launch(timezone_id, channel)
+            except Exception as exc:
+                if not channel:
+                    raise
+                logger.warning(
+                    "Could not start Chromium channel %r (%s); falling back to the headless shell. "
+                    "Run 'uv run playwright install chromium' to install the full browser.",
+                    channel,
+                    str(exc).splitlines()[0] if str(exc) else type(exc).__name__,
+                )
+                channel = ""
+                self._context = self._launch(timezone_id, channel)
         except Exception as exc:  # pragma: no cover - launch failures are env-specific
             self.close()
             raise NavigationError(f"Failed to launch Chromium: {exc}") from exc
+        logger.info("Browser: %s", f"channel {channel!r}" if channel else "headless shell / default build")
 
         self._context.set_default_timeout(self.settings.browser_timeout_ms)
         self._context.set_default_navigation_timeout(self.settings.browser_timeout_ms)
+        self._context.add_init_script(EXPORT_HELPER_SCRIPT)
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
         logger.info("Chromium ready")
+
+    def _launch(self, timezone_id: str, channel: str) -> BrowserContext:
+        assert self._playwright is not None
+        options = {"channel": channel} if channel else {}
+        return self._playwright.chromium.launch_persistent_context(
+            user_data_dir=str(self.settings.session_dir),
+            headless=self.headless,
+            accept_downloads=True,
+            downloads_path=str(self.settings.download_dir),
+            args=list(self.settings.browser_args),
+            slow_mo=self.settings.slow_mo_ms or 0,
+            user_agent=self.settings.user_agent,
+            viewport={
+                "width": self.settings.viewport_width,
+                "height": self.settings.viewport_height,
+            },
+            locale="en-US",
+            timezone_id=timezone_id,
+            **options,
+        )
 
     def close(self) -> None:
         """Close the context and stop the driver.  Never raises."""

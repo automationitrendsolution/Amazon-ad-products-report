@@ -327,3 +327,49 @@ def test_export_wait_grows_with_rows_and_ignores_a_short_setting():
     assert export_timeout_s(120_000, None) == 300  # the server's old 120 s is raised to the floor
     assert export_timeout_s(120_000, 642) == 60 + 0.5 * 642
     assert export_timeout_s(900_000, 642) == 900
+
+
+_BUILD_CSV = (
+    'const rows = [HEADER]; for (let i = 1; i <= 8; i++) rows.push(line(i));'
+    'const blob = new Blob([rows.join("\\n") + "\\n"], {type: "text/csv"});'
+)
+
+
+def _open(products_page, html: str) -> None:
+    """Load ``html`` by navigation, so the browser's init script runs as it does on Amazon."""
+    products_page.page.route(
+        "https://ads.test/products", lambda route: route.fulfill(status=200, body=html, content_type="text/html")
+    )
+    products_page.page.goto("https://ads.test/products")
+
+
+def test_export_that_prefers_a_save_dialog_falls_back_to_a_download(products_page):
+    # A save dialog cannot open in headless Chromium; with the API hidden the page uses <a download>.
+    _open(products_page, _small_page(
+        _BUILD_CSV
+        + 'if (window.showSaveFilePicker) { window.showSaveFilePicker().then(() => {}); return; }'
+        'const a = document.createElement("a"); a.href = URL.createObjectURL(blob);'
+        'a.download = "Products.csv"; document.body.appendChild(a); a.click();'
+    ))
+    yesterday = ResolvedPeriod("yesterday", date(2026, 10, 28))
+    products_page.select_period(yesterday)
+
+    paged = products_page.export_all(yesterday)
+
+    assert products_page.page.evaluate("typeof window.showSaveFilePicker") == "undefined"
+    assert combine_exports(paged.paths, expected_total=paged.total).row_count == 8
+
+
+def test_export_built_in_memory_but_never_downloaded_is_read_back(products_page):
+    _open(products_page, _small_page(
+        _BUILD_CSV
+        + 'const junk = URL.createObjectURL(new Blob(["not an export, just some bytes"]));'
+        'const url = URL.createObjectURL(blob); URL.revokeObjectURL(url);'
+    ))
+    yesterday = ResolvedPeriod("yesterday", date(2026, 10, 28))
+    products_page.select_period(yesterday)
+
+    paged = products_page.export_all(yesterday)
+
+    assert len(paged.files) == 1
+    assert combine_exports(paged.paths, expected_total=paged.total).row_count == 8

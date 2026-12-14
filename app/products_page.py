@@ -24,6 +24,7 @@ When a run fails naming a key, put the working selector at the top of that list.
 
 from __future__ import annotations
 
+import base64
 import re
 import time
 from collections.abc import Callable
@@ -43,6 +44,7 @@ from .downloader import DownloadResult, target_filename, validate_download
 from .exceptions import (
     AdFlowError,
     AuthenticationError,
+    CSVValidationError,
     DateMismatchError,
     DownloadError,
     NavigationError,
@@ -677,6 +679,29 @@ class ProductsPage:
         traffic: list[str] = []
         api_calls = [0]
         clicked_at = [time.monotonic()]
+        #: Browser console errors, uncaught exceptions and failed requests after the click.
+        page_errors: list[str] = []
+
+        def note_error(text: str) -> None:
+            text = " ".join(str(text).split())[:300]
+            if text and text not in page_errors and len(page_errors) < 20:
+                page_errors.append(f"+{time.monotonic() - clicked_at[0]:5.1f}s {text}")
+
+        def on_console(message) -> None:
+            try:
+                if message.type == "error":
+                    note_error(f"console error: {message.text}")
+            except Exception:
+                pass
+
+        def on_page_error(error) -> None:
+            note_error(f"uncaught: {error}")
+
+        def on_request_failed(request) -> None:
+            try:
+                note_error(f"request failed: {request.method} {safe_url(request.url)} ({request.failure})")
+            except Exception:
+                pass
 
         def on_download(download: Download) -> None:
             captured.append(download)
@@ -703,10 +728,16 @@ class ProductsPage:
                 pass
 
         context = self.session.context
+        blobs_before = self._blob_seq()
         self.page.on("download", on_download)
+        self.page.on("console", on_console)
+        self.page.on("pageerror", on_page_error)
+        self.page.on("requestfailed", on_request_failed)
         context.on("page", on_page)
         context.on("response", on_response)
         timeout_s = export_timeout_s(self.settings.download_timeout_ms, expected_rows)
+        label = f"{period.period}-p{number:02d}"
+        from_memory: DownloadResult | None = None
         logger.info(
             "Clicking Export on page %d; waiting up to %.0f s for the file%s",
             number,
@@ -719,6 +750,10 @@ class ProductsPage:
             deadline = started + timeout_s
             menu_tried = confirm_tried = reclicked = noticed = False
             next_progress = 60.0
+            next_blob_check = 2.0
+            blobs: list[dict] = []
+            blob_seen_at: float | None = None
+            tried_blobs: set[int] = set()
             popup_seen_at: float | None = None
             file_seen_at: float | None = None
             while not captured and time.monotonic() < deadline:
@@ -767,6 +802,24 @@ class ProductsPage:
                         timeout_s,
                         api_calls[0],
                     )
+                if elapsed > next_blob_check and not blobs:
+                    next_blob_check = elapsed + 2.0
+                    blobs = self._new_blobs(blobs_before)
+                    if blobs:
+                        blob_seen_at = time.monotonic()
+                        logger.info(
+                            "Export on page %d: the page built %d file(s) in memory (%s); waiting for its download",
+                            number,
+                            len(blobs),
+                            ", ".join(f"{b.get('size')} bytes {b.get('type') or 'untyped'}" for b in blobs),
+                        )
+                if blob_seen_at is not None and time.monotonic() - blob_seen_at > 8:
+                    # The page made a file but did not download it: read it back.
+                    from_memory = self._first_usable_blob(blobs, tried_blobs, label, number)
+                    if from_memory is not None:
+                        break
+                    blobs, blob_seen_at = [], None
+                    blobs_before = max([blobs_before, *tried_blobs])
                 if file_responses and file_seen_at is None:
                     file_seen_at = time.monotonic()
                 if file_seen_at is not None and time.monotonic() - file_seen_at > 10:
@@ -776,14 +829,23 @@ class ProductsPage:
                 if popup_seen_at is not None and time.monotonic() - popup_seen_at > 15:
                     break  # a tab opened and nothing downloaded from it
         finally:
-            self.page.remove_listener("download", on_download)
+            for event, handler in (
+                ("download", on_download),
+                ("console", on_console),
+                ("pageerror", on_page_error),
+                ("requestfailed", on_request_failed),
+            ):
+                self.page.remove_listener(event, handler)
             context.remove_listener("page", on_page)
             context.remove_listener("response", on_response)
 
         self._last_export_at = time.monotonic()
-        label = f"{period.period}-p{number:02d}"
         if captured:
             return self._save_download(captured[0], label)
+        if from_memory is None:
+            from_memory = self._first_usable_blob(self._new_blobs(blobs_before), tried_blobs, label, number)
+        if from_memory is not None:
+            return from_memory
         if file_responses:
             return self._save_response(file_responses[-1], label)
         if popups:
@@ -803,6 +865,12 @@ class ProductsPage:
             )
         else:
             logger.error("Export on page %d: the page made no Amazon API call after the click", number)
+        if page_errors:
+            logger.error(
+                "Export on page %d: browser errors after the click:\n  %s", number, "\n  ".join(page_errors)
+            )
+        else:
+            logger.error("Export on page %d: no browser console error after the click", number)
         self.session.capture_failure("export-timeout")
         raise DownloadError(
             f"Clicked Export on page {number}, but no file arrived within {timeout_s * 1000:.0f} ms "
@@ -856,6 +924,69 @@ class ProductsPage:
             if len(seen) >= 6:
                 break
         return " | ".join(repr(t) for t in seen)
+
+    def _blob_seq(self) -> int:
+        """How many file-like Blobs the page has made so far (see browser.EXPORT_HELPER_SCRIPT)."""
+        try:
+            return int(self.page.evaluate("() => window.__adflowBlobSeq || 0"))
+        except Exception:
+            return 0
+
+    def _new_blobs(self, after: int) -> list[dict]:
+        """Blobs made since sequence number ``after``: ``{seq, type, size}``, oldest first."""
+        try:
+            found = self.page.evaluate(
+                "after => (window.__adflowBlobs || []).filter(b => b.seq > after)"
+                ".map(b => ({seq: b.seq, type: b.type, size: b.size}))",
+                after,
+            )
+        except Exception:
+            return []
+        return list(found or [])
+
+    def _first_usable_blob(
+        self, blobs: list[dict], tried: set[int], label: str, number: int
+    ) -> DownloadResult | None:
+        """Save the newest in-memory file that is a valid export; skip ones already tried."""
+        for blob in reversed(blobs):
+            if blob["seq"] in tried:
+                continue
+            tried.add(blob["seq"])
+            try:
+                return self._save_blob(blob, label)
+            except (DownloadError, CSVValidationError) as exc:
+                logger.warning("Export on page %d: an in-memory file is not the export: %s", number, exc)
+        return None
+
+    def _save_blob(self, blob: dict, label: str) -> DownloadResult:
+        """Save a file the page built in memory (a Blob) but never downloaded."""
+        try:
+            encoded = self.page.evaluate(
+                """async seq => {
+                    const entry = (window.__adflowBlobs || []).find(b => b.seq === seq);
+                    if (!entry) return null;
+                    const bytes = new Uint8Array(await entry.blob.arrayBuffer());
+                    let text = "";
+                    for (let i = 0; i < bytes.length; i += 0x8000) {
+                        text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+                    }
+                    return btoa(text);
+                }""",
+                blob["seq"],
+            )
+        except Exception as exc:
+            raise DownloadError(f"Could not read the in-memory export: {exc}") from exc
+        if not encoded:
+            raise DownloadError("The in-memory export is gone")
+        target = self.settings.download_dir / target_filename("Products.csv", label)
+        target.write_bytes(base64.b64decode(encoded))
+        try:
+            size = validate_download(target)
+        except CSVValidationError:
+            target.unlink(missing_ok=True)
+            raise
+        logger.info("Export captured from the file the page built in memory: %s", target)
+        return DownloadResult(path=target, size_bytes=size, suggested_filename="Products.csv")
 
     def _save_response(self, response: Response, label: str) -> DownloadResult:
         """Save an export the page fetched over the network but never downloaded."""

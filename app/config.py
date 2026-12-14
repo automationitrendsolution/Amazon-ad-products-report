@@ -71,6 +71,12 @@ def _get(name: str, default: str | None = None) -> str | None:
     return value if value else default
 
 
+def _browser_channel() -> str:
+    """BROWSER_CHANNEL: "chromium" (default, the full browser) or "shell" for Playwright's headless shell."""
+    value = (_get("BROWSER_CHANNEL") or "chromium").lower()
+    return "" if value in {"shell", "headless-shell", "none", "default"} else value
+
+
 def _require(name: str) -> str:
     value = _get(name)
     if not value:
@@ -248,6 +254,8 @@ class Settings:
     download_timeout_ms: int
     slow_mo_ms: int
     user_agent: str | None
+    #: Playwright channel: "chromium" = the full browser in headless mode; "" = the stripped headless shell.
+    browser_channel: str
     browser_args: tuple[str, ...]
     viewport_width: int
     viewport_height: int
@@ -405,6 +413,7 @@ def load_settings(env_file: Path | str | None = None, *, override: bool = False)
         download_timeout_ms=_get_int("DOWNLOAD_TIMEOUT_MS", 300_000, minimum=1_000),
         slow_mo_ms=_get_int("SLOW_MO_MS", 0, minimum=0),
         user_agent=_get("BROWSER_USER_AGENT"),
+        browser_channel=_browser_channel(),
         browser_args=_browser_args(),
         viewport_width=_get_int("VIEWPORT_WIDTH", 1920, minimum=320),
         viewport_height=_get_int("VIEWPORT_HEIGHT", 1080, minimum=320),
