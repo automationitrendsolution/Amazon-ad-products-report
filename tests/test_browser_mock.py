@@ -230,3 +230,59 @@ def test_small_table_without_a_footer_is_exported_from_its_only_page(products_pa
 
     assert paged.total == 8 and len(paged.files) == 1
     assert combine_exports(paged.paths, expected_total=paged.total).row_count == 8
+
+
+def _small_page(export_js: str) -> str:
+    """The 8-row table (no footer) with Export replaced by ``export_js``."""
+    page = mock_page().replace("const TOTAL = 437", "const TOTAL = 8").replace(
+        "<body>", "<body><style>#perpage, #footer, #next { display: none; }</style>"
+    )
+    start = page.index('document.getElementById("export").onclick')
+    end = page.index("render();\n</script>")
+    return page[:start] + f'document.getElementById("export").onclick = () => {{ {export_js} }};\n' + page[end:]
+
+
+def test_export_fetched_over_the_network_without_a_download_is_still_captured(products_page):
+    # The page fetches the CSV but its own download trigger never fires.
+    body = "\n".join([HEADER] + [
+        f'"Product {i}",Delivering,Product,Eligible,"$1.50",9.71%,"1,000",{i},"$1.00",1,0,"$0.00"' for i in range(1, 9)
+    ]) + "\n"
+    products_page.page.route(
+        "https://ads.example/export*",
+        lambda route: route.fulfill(
+            status=200,
+            body=body,
+            headers={
+                "content-type": "text/csv",
+                "content-disposition": 'attachment; filename="Products_Dec_13_2026.csv"',
+                "access-control-allow-origin": "*",
+            },
+        ),
+    )
+    products_page.page.set_content(_small_page('fetch("https://ads.example/export?id=1");'))
+    yesterday = ResolvedPeriod("yesterday", date(2026, 10, 28))
+
+    products_page.select_period(yesterday)
+    paged = products_page.export_all(yesterday)
+
+    assert len(paged.files) == 1 and paged.files[0].suggested_filename == "Products_Dec_13_2026.csv"
+    assert combine_exports(paged.paths, expected_total=paged.total).row_count == 8
+
+
+def test_export_without_a_file_logs_what_the_page_shows(products_page, settings, caplog):
+    import dataclasses
+    import logging
+
+    from app.exceptions import DownloadError
+
+    products_page.settings = dataclasses.replace(settings, download_timeout_ms=12_000)
+    products_page.page.set_content(_small_page(
+        'const t = document.createElement("div"); t.setAttribute("role", "status");'
+        't.textContent = "Your export is being prepared. Check Downloads."; document.body.appendChild(t);'
+    ))
+    yesterday = ResolvedPeriod("yesterday", date(2026, 10, 28))
+    products_page.select_period(yesterday)
+
+    with caplog.at_level(logging.INFO, logger="products-report"), pytest.raises(DownloadError):
+        products_page.export_all(yesterday)
+    assert "Your export is being prepared" in caplog.text

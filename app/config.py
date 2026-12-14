@@ -402,7 +402,7 @@ def load_settings(env_file: Path | str | None = None, *, override: bool = False)
         lock_file=_get_path("LOCK_FILE", data_dir / "products_report.lock"),
         headless=_get_bool("HEADLESS", True),
         browser_timeout_ms=_get_int("BROWSER_TIMEOUT_MS", 60_000, minimum=1_000),
-        download_timeout_ms=_get_int("DOWNLOAD_TIMEOUT_MS", 120_000, minimum=1_000),
+        download_timeout_ms=_get_int("DOWNLOAD_TIMEOUT_MS", 300_000, minimum=1_000),
         slow_mo_ms=_get_int("SLOW_MO_MS", 0, minimum=0),
         user_agent=_get("BROWSER_USER_AGENT"),
         browser_args=_browser_args(),

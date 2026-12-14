@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from playwright.sync_api import Download, Locator, Page
+from playwright.sync_api import Download, Locator, Page, Response
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -54,6 +54,33 @@ from .products_csv import read_export
 from .selectors import candidates, find_first, is_present
 
 logger = get_logger("products-page")
+
+#: Request types worth logging / inspecting after Export (not images, fonts, css).
+_API_RESOURCE_TYPES = frozenset({"xhr", "fetch", "document", "other"})
+#: How many post-Export requests the failure log keeps.
+_TRAFFIC_KEPT = 25
+_FILE_CONTENT_TYPES = ("text/csv", "application/csv", "text/comma-separated-values", "text/tab-separated-values")
+_FILE_EXTENSIONS = (".csv", ".csv.gz", ".tsv")
+_DISPOSITION_NAME = re.compile(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", re.IGNORECASE)
+
+
+def _looks_like_export_file(url: str, headers: dict[str, str]) -> bool:
+    """Whether a network response is the export file itself."""
+    disposition = headers.get("content-disposition", "").lower()
+    content_type = headers.get("content-type", "").lower()
+    path = url.split("?", 1)[0].lower()
+    if "attachment" in disposition:
+        return True
+    if any(kind in content_type for kind in _FILE_CONTENT_TYPES):
+        return True
+    return "octet-stream" in content_type and path.endswith(_FILE_EXTENSIONS)
+
+
+def _filename_from(url: str, headers: dict[str, str]) -> str:
+    match = _DISPOSITION_NAME.search(headers.get("content-disposition", ""))
+    if match:
+        return match.group(1).strip()
+    return url.split("?", 1)[0].rsplit("/", 1)[-1] or "Products.csv"
 
 
 # ---------------------------------------------------------------------------
@@ -616,6 +643,11 @@ class ProductsPage:
         )
         captured: list[Download] = []
         popups: list[Page] = []
+        #: Responses that carry the file itself (CSV / attachment), in case the
+        #: page fetches the export but its own download trigger never fires.
+        file_responses: list[Response] = []
+        #: Page requests made after the click (path only), for the failure log.
+        traffic: list[str] = []
 
         def on_download(download: Download) -> None:
             captured.append(download)
@@ -624,15 +656,30 @@ class ProductsPage:
             popups.append(page)
             page.on("download", on_download)
 
+        def on_response(response: Response) -> None:
+            # Only cached properties here: no round trips inside an event handler.
+            try:
+                if response.request.resource_type not in _API_RESOURCE_TYPES:
+                    return
+                traffic.append(f"{response.request.method} {safe_url(response.url)} -> {response.status}")
+                del traffic[:-_TRAFFIC_KEPT]
+                if response.ok and _looks_like_export_file(response.url, response.headers):
+                    file_responses.append(response)
+            except Exception:  # never let diagnostics break the export
+                pass
+
         context = self.session.context
         self.page.on("download", on_download)
         context.on("page", on_page)
+        context.on("response", on_response)
+        timeout_s = self.settings.download_timeout_ms / 1000
         try:
             control.click()
             started = time.monotonic()
-            deadline = started + self.settings.download_timeout_ms / 1000
-            menu_tried = confirm_tried = reclicked = False
+            deadline = started + timeout_s
+            menu_tried = confirm_tried = reclicked = noticed = False
             popup_seen_at: float | None = None
+            file_seen_at: float | None = None
             while not captured and time.monotonic() < deadline:
                 self.page.wait_for_timeout(250)
                 elapsed = time.monotonic() - started
@@ -648,10 +695,24 @@ class ProductsPage:
                     if confirm is not None and not captured:
                         logger.info("Export opened a dialog; confirming it")
                         confirm.click()
-                if not reclicked and not popups and elapsed > 30:
+                if not noticed and elapsed > 10:
+                    noticed = True
+                    shown = self._export_notices()
+                    if shown:
+                        logger.info("After Export on page %d the page shows: %s", number, shown)
+                if not reclicked and not popups and not file_responses and elapsed > 45:
                     reclicked = True
-                    logger.warning("No file 30 s after Export on page %d; clicking Export again", number)
-                    control.click()
+                    if self._export_is_busy(control):
+                        # A second click while Amazon is still building the file
+                        # can cancel it and start over; wait for the first one.
+                        logger.info("Export on page %d is still being prepared; waiting (no second click)", number)
+                    else:
+                        logger.warning("No file 45 s after Export on page %d; clicking Export again", number)
+                        control.click()
+                if file_responses and file_seen_at is None:
+                    file_seen_at = time.monotonic()
+                if file_seen_at is not None and time.monotonic() - file_seen_at > 10:
+                    break  # the file came over the network but no download followed
                 if popups and popup_seen_at is None:
                     popup_seen_at = time.monotonic()
                 if popup_seen_at is not None and time.monotonic() - popup_seen_at > 15:
@@ -659,18 +720,96 @@ class ProductsPage:
         finally:
             self.page.remove_listener("download", on_download)
             context.remove_listener("page", on_page)
+            context.remove_listener("response", on_response)
 
         self._last_export_at = time.monotonic()
         label = f"{period.period}-p{number:02d}"
         if captured:
             return self._save_download(captured[0], label)
+        if file_responses:
+            return self._save_response(file_responses[-1], label)
         if popups:
             return self._fetch_popup(popups[0], label)
+
+        # Nothing arrived: log what the page says, so the next fix is not a guess.
+        logger.error("Export on page %d: button now %s", number, self._describe_control(control))
+        shown = self._export_notices()
+        logger.error("Export on page %d: visible notices/menus: %s", number, shown or "none")
+        if traffic:
+            logger.error(
+                "Export on page %d: last %d page request(s) after the click:\n  %s",
+                number,
+                len(traffic),
+                "\n  ".join(traffic),
+            )
+        else:
+            logger.error("Export on page %d: the page made no request at all after the click", number)
         self.session.capture_failure("export-timeout")
         raise DownloadError(
             f"Clicked Export on page {number}, but no file arrived within {self.settings.download_timeout_ms} ms "
-            "(config/selectors.json 'export_button' / 'export_menu_item')."
+            "(config/selectors.json 'export_button' / 'export_menu_item'; see the notices logged above)."
         )
+
+    def _export_is_busy(self, control: Locator) -> bool:
+        """Whether the Export button says it is still working (disabled, busy, spinner)."""
+        try:
+            if not control.is_enabled():
+                return True
+            for attribute in ("aria-disabled", "aria-busy"):
+                if (control.get_attribute(attribute) or "").lower() == "true":
+                    return True
+            text = " ".join(control.inner_text(timeout=1_000).split()).lower()
+            if text and text != "export":
+                return True  # e.g. "Exporting..." / "Preparing"
+            return control.locator("[data-testid='storm-ui-icon-spinner'], [role='progressbar']").count() > 0
+        except Exception:
+            return False
+
+    def _describe_control(self, control: Locator) -> str:
+        try:
+            text = " ".join(control.inner_text(timeout=1_000).split())
+            enabled = control.is_enabled()
+            busy = control.get_attribute("aria-busy") or "-"
+            disabled = control.get_attribute("aria-disabled") or "-"
+            return f"{text!r} (enabled={enabled}, aria-disabled={disabled}, aria-busy={busy})"
+        except Exception as exc:
+            return f"unreadable ({type(exc).__name__})"
+
+    def _export_notices(self) -> str:
+        """Text of visible alerts, toasts, dialogs and menus (short, de-duplicated).
+
+        Only these UI messages are logged -- never the page body, which holds
+        account data.
+        """
+        seen: list[str] = []
+        for selector in candidates("export_notice"):
+            try:
+                found = self.page.locator(selector)
+                for index in range(min(found.count(), 5)):
+                    element = found.nth(index)
+                    if not element.is_visible():
+                        continue
+                    text = " ".join(element.inner_text(timeout=1_000).split())[:200]
+                    if text and text not in seen:
+                        seen.append(text)
+            except Exception:
+                continue
+            if len(seen) >= 6:
+                break
+        return " | ".join(repr(t) for t in seen)
+
+    def _save_response(self, response: Response, label: str) -> DownloadResult:
+        """Save an export the page fetched over the network but never downloaded."""
+        try:
+            body = response.body()
+        except Exception as exc:
+            raise DownloadError(f"Could not read the export response body: {exc}") from exc
+        name = _filename_from(response.url, response.headers)
+        target = self.settings.download_dir / target_filename(name, label)
+        target.write_bytes(body)
+        logger.info("Export captured from the network response %s: %s", safe_url(response.url), target)
+        size = validate_download(target)
+        return DownloadResult(path=target, size_bytes=size, suggested_filename=name)
 
     def _save_download(self, download: Download, label: str) -> DownloadResult:
         failure = download.failure()

@@ -154,7 +154,19 @@
     "role=menuitem[name=/csv/i]",
     "role=option[name=/csv/i]",
     "role=menuitem[name=/export/i]",
+    "role=menuitem[name=/download/i]",
+    "role=option[name=/download/i]",
     "[role='menu'] >> text=/csv/i"
+  ],
+  "_note_export_notice": "Not clicked: when Export produces no file, the visible text of these (toasts, alerts, dialogs, open menus) is written to the log, so the log says what Amazon showed instead.",
+  "export_notice": [
+    "[role='alert']",
+    "[role='alertdialog']",
+    "[role='status']",
+    "[role='dialog']",
+    "[role='menu']",
+    "[aria-live='assertive']",
+    "[aria-live='polite']"
   ],
   "export_confirm_button": [
     "[role='dialog'] >> role=button[name=/^(export|download)$/i]",
